@@ -4,7 +4,7 @@ const VERSION = new URL(self.location.href).searchParams.get('v') || 'dev';
 const CACHE = 'alameer-' + VERSION;
 const SHELL = [
   './', './index.html', './app.css', './app.js', './util.js', './store.js', './xlsx.js', './config.js',
-  './manifest.webmanifest', './guide.txt',
+  './manifest.webmanifest', './guide.txt', './checkin.html', './checkin.js', './qr.js',
   './icons/logo.png', './icons/icon-192.png', './icons/badge-96.png', './icons/favicon-32.png'
 ];
 

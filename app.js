@@ -60,7 +60,13 @@ const ICONS = {
   send: '<path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3"/>',
   share: '<path d="M12 3v12M7.5 7.5 12 3l4.5 4.5"/><path d="M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/>',
-  dots: '<circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/>'
+  dots: '<circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/>',
+  nfc: '<path d="M7 8.2a5.2 5.2 0 0 1 0 7.6"/><path d="M10.4 5.6a9 9 0 0 1 0 12.8"/><path d="M13.8 3a12.8 12.8 0 0 1 0 18"/>',
+  qr: '<rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1.2"/><rect x="14" y="3.5" width="6.5" height="6.5" rx="1.2"/><rect x="3.5" y="14" width="6.5" height="6.5" rx="1.2"/><path d="M14 14h2.5v2.5H14zM18 18h2.5v2.5H18zM14 18.5v2M18.5 14h2"/>',
+  print: '<path d="M7 9V3.5h10V9"/><rect x="3.5" y="9" width="17" height="8" rx="2"/><path d="M7 14h10v6.5H7z"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+  expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  alert: '<path d="M12 3.5 2.8 19.5h18.4z"/><path d="M12 10v4.5M12 17.2h.01"/>'
 };
 function ic(n, s = 24, w = 2) {
   return `<svg class="ic" viewBox="0 0 24 24" width="${s}" height="${s}" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[n] || ''}</svg>`;
@@ -75,7 +81,9 @@ const S = {
   section: LS.get('section', 'all'), q: '', filter: 'all', sort: 'urgency', checkin: false, limit: 120,
   simToday: SS.get('today', null), online: navigator.onLine,
   sheetOpen: false, sheetPushed: false, awaitWA: null, unsubs: [], uid: null,
-  installEvt: null, swReg: null, push: { perm: 'default', subscribed: false }, devTaps: [], showDone: true
+  installEvt: null, swReg: null, push: { perm: 'default', subscribed: false }, devTaps: [], showDone: true,
+  // الحضور الذاتي (NFC و QR)
+  bindings: [], bindBy: {}, links: [], linksReady: false, ins: [], insDate: null, insUn: null, insReady: false, unmerged: [], wake: null, flashQ: []
 };
 const today = () => S.simToday || U.todayStr();
 const isOwner = () => !!(S.user && S.user.role === 'owner');
@@ -135,14 +143,15 @@ async function boot() {
   S.store.onUser(onUser);
   registerSW();
   window.addEventListener('popstate', onPop);
-  window.addEventListener('online', () => { S.online = true; refresh(); });
+  window.addEventListener('online', () => { S.online = true; refresh(); mergeSelf(); });
   window.addEventListener('offline', () => { S.online = false; refresh(); });
   window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); S.installEvt = e; if (S.route && S.route.name === 'install') render(); });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
     if (S.awaitWA) setTimeout(askWASent, 350);
     if (S.swReg) S.swReg.update().catch(() => {});
-    const t = U.todayStr(); if (!S.simToday && S.lastDay && S.lastDay !== t) refresh(); S.lastDay = t;
+    const t = U.todayStr(); if (!S.simToday && S.lastDay && S.lastDay !== t) { watchToday(); refresh(); } S.lastDay = t;
+    if (S.route && S.route.name === 'door') keepAwake(true);
   });
   S.lastDay = U.todayStr();
 }
@@ -164,9 +173,34 @@ async function onUser(u) {
     S.byId = {}; S.members.forEach(m => { S.byId[m.id] = m; });
     S.membersLoaded = true; S.sync = meta || S.sync;
     refresh();
+    if (S.unmerged.length) mergeSelf();
   }, err), 'members'));
   S.unsubs.push(keepWatching(err => st_.watchSettings(d => { S.settings = U.mergeSettings(d); refresh(); }, err), 'settings'));
-  S.unsubs.push(st_.watchMeta(m => { S.meta = Object.assign({}, m); if (S.route && S.route.name === 'dev') refresh(); }));
+  S.unsubs.push(st_.watchMeta(m => {
+    const hadDoor = S.meta && S.meta.door && S.meta.door.key;
+    S.meta = Object.assign({}, m);
+    const door = S.meta.door && S.meta.door.key;
+    if (S.route && (S.route.name === 'dev' || (S.route.name === 'door' && hadDoor !== door))) render();
+  }));
+  S.unsubs.push(st_.watchBindings(l => {
+    S.bindings = l || []; S.bindBy = {};
+    S.bindings.forEach(b => { (S.bindBy[b.memberId] = S.bindBy[b.memberId] || []).push(b); });
+    selfRefresh();
+  }));
+  S.unsubs.push(st_.watchLinkRequests(l => {
+    const prev = new Set(S.links.map(x => x.uid));
+    S.links = (l || []).slice().sort((a, b) => toMs(a.at) - toMs(b.at));
+    const fresh = S.links.filter(x => !prev.has(x.uid));
+    if (S.linksReady && fresh.length) {
+      if (navigator.vibrate) try { navigator.vibrate([15, 40, 15]); } catch (e) {}
+      if (!S.sheetOpen) toast('طلب ربط جوال جديد: \u2066' + U.prettyPhone(fresh[0].phone) + '\u2069', { label: 'افتح', fn: () => linksSheet() });
+    }
+    S.linksReady = true;
+    selfRefresh();
+  }));
+  S.unsubs.push(st_.watchUnmerged(list => { S.unmerged = list || []; mergeSelf(); }));
+  S.unsubs.push(() => { if (S.insUn) { try { S.insUn(); } catch (e) {} S.insUn = null; S.insDate = null; } });
+  watchToday();
   if (u.role === 'owner') {
     S.unsubs.push(st_.watchStaff(l => { S.staff = l || []; if (S.route && ['staff', 'settings'].includes(S.route.name)) refresh(); }));
     S.unsubs.push(st_.watchPushSubs(l => { S.subs = l; if (S.route && ['dev', 'settings'].includes(S.route.name)) refresh(); }));
@@ -266,6 +300,7 @@ function render(anim) {
   bar.hidden = !v.tab;
   renderTabbar(v.tab);
   if (v.mount) v.mount(r, root, anim);
+  keepAwake(r.name === 'door');
 }
 function refresh() {
   if (!S.ready || !S.user || S.user.pending || !S.user.active || !S.route) return;
@@ -365,6 +400,8 @@ VIEWS.home = {
         <button class="qa" data-act="checkinMode"><span class="bub">${ic('cal', 26)}</span>تسجيل حضور</button>
         <button class="qa" data-act="dayPass"><span class="bub">${ic('ticket', 26)}</span>Day Pass</button>
       </div>
+      <div data-slot="links"></div>
+      <div data-slot="door"></div>
       <div data-slot="push"></div>
       <div class="mt" data-slot="remind"></div>
       <section class="sec"><div class="sec-h"><h2>بينتهوا قريباً</h2><a href="#" data-act="filterGo" data-f="soon">الكل</a></div><div data-slot="soon"></div></section>
@@ -386,6 +423,8 @@ VIEWS.home = {
       ? `<button class="alert-card" data-tab="reminders"><span class="bub">${ic('bell', 26)}</span><span class="tx"><b>${esc(U.countPhrase(need.length))} بحاجة تذكير</b><small>${[nT ? nT + ' بينتهي اليوم' : '', nS ? nS + ' قرب ينتهي' : '', nE ? nE + ' انتهى' : ''].filter(Boolean).join(' · ')}</small></span>${ic('chev', 22)}</button>`
       : (S.membersLoaded && list.length ? `<div class="alert-card ok"><span class="bub">${ic('check', 26)}</span><span class="tx"><b>كل التذكيرات مبعوتة</b><small>ما في حدا بحاجة تذكير هلأ</small></span></div>` : ''));
     slot(root, 'push', pushNudgeHTML());
+    slot(root, 'links', linksBannerHTML());
+    slot(root, 'door', doorStripHTML());
     const soon = list.filter(m => { const d = dl(m); return !U.isShort(m) && d >= 0 && d <= S.settings.alertDays; }).sort((a, b) => dl(a) - dl(b)).slice(0, 5);
     slot(root, 'soon', !S.membersLoaded ? skeleton(3) : soon.length ? `<ul class="list">${soon.map((m, i) => rowHTML(m, i)).join('')}</ul>` : `<div class="card">${emptyHTML('check', 'ما في حدا قرب ينتهي اشتراكه', '')}</div>`);
     const recent = list.slice().sort((a, b) => String(b.periodAt || b.createdAt || '').localeCompare(String(a.periodAt || a.createdAt || ''))).slice(0, 5);
@@ -424,7 +463,7 @@ VIEWS.members = {
     base.forEach(m => { const s = st(m); if (cnt[s] !== undefined) cnt[s]++; if (visitedToday(m)) cnt.here++; });
     slot(root, 'count', S.membersLoaded ? esc(U.countPhrase(base.length)) + (S.section !== 'all' ? ' · ' + U.SECTIONS[S.section] : '') : 'جاري التحميل…');
     slot(root, 'chips', FILTERS.map(([k, l]) => `<button class="chip" data-act="filter" data-f="${k}" aria-pressed="${!S.q && S.filter === k}">${l} <b>${cnt[k]}</b></button>`).join(''));
-    slot(root, 'mode', S.checkin ? `<div class="banner-mode">${ic('cal', 22)}<span>تسجيل الحضور: اضغط ✓ جنب اسم المشترك</span><button data-act="checkinOff">خلص</button></div>` : '');
+    slot(root, 'mode', S.checkin ? `<div class="banner-mode">${ic('cal', 22)}<span>تسجيل الحضور: اضغط ✓ جنب اسم المشترك</span><button data-go="door" aria-label="شاشة الحضور" style="display:inline-flex">${ic('qr', 22)}</button><button data-act="checkinOff">خلص</button></div>` : '');
     const qn = U.norm(S.q);
     let arr = base;
     if (qn) {
@@ -478,6 +517,7 @@ VIEWS.member = {
     const hist = Array.isArray(m.history) ? m.history : [];
     const paid = [m.price].concat(hist.map(h => h.price)).filter(x => x !== null && x !== undefined && !isNaN(x)).reduce((a, b) => a + Number(b), 0);
     const here = visitedToday(m);
+    const tin = S.ins.find(x => x.memberId === m.id && x.date === t);
     const statusTxt = s === 'expired' ? 'منتهي' : s === 'soon' ? 'قرب ينتهي' : U.isShort(m) ? 'Day Pass' : 'فعّال';
     return bar(m.name, `<button class="iconbtn ghost" data-act="edit" data-id="${esc(m.id)}" aria-label="تعديل">${ic('edit', 24)}</button>`) + `
       <div class="pf-head">
@@ -485,6 +525,7 @@ VIEWS.member = {
         <h1>${esc(m.name)}</h1>
         <div class="ph ltr">${esc(U.prettyPhone(m.phone))}</div>
         <div class="tags"><span class="tag st-${s}">${statusTxt}</span>${m.section ? `<span class="tag">${U.SECTIONS[m.section] || ''}</span>` : ''}${m.captain ? `<span class="tag gold">${ic('crown', 14)}${esc(m.captain)}</span>` : ''}</div>
+        ${tin ? `<p class="hint" style="justify-content:center;margin:2px 0 0">${ic(tin.via === 'staff' ? 'cal' : tin.via, 16)} حضر اليوم ${esc(clock(new Date(toMs(tin.at) || Date.now()).toISOString()))} · ${esc(VIA[tin.via] || '')}${tin.via === 'staff' && tin.by ? ' (' + esc(tin.by) + ')' : ''}</p>` : ''}
       </div>
       <div class="card ring-card">
         <div class="ring" style="--c:${color}"><svg viewBox="0 0 120 120"><circle class="trk" cx="60" cy="60" r="52"/><circle class="val" cx="60" cy="60" r="52" stroke-dasharray="${C.toFixed(2)}" stroke-dashoffset="${(C * (1 - pct)).toFixed(2)}"/></svg>
@@ -515,6 +556,7 @@ VIEWS.member = {
       <section class="sec"><div class="sec-h"><h2>الاشتراكات والعروض</h2></div>
         <div class="card pad"><ol class="tl">${timelineHTML(m)}</ol></div></section>
       ${m.notes ? `<section class="sec"><div class="sec-h"><h2>ملاحظات</h2></div><div class="card note-box">${esc(m.notes)}</div></section>` : ''}
+      ${bindSectionHTML(m)}
       <section class="sec"><div class="card pad"><dl class="kv">
         <div><dt>سجّله أول مرة</dt><dd>${esc(m.createdByName || '—')}</dd></div>
         <div><dt>تاريخ التسجيل</dt><dd>${esc(m.createdAt ? U.fmtD(m.createdAt.slice(0, 10)) : '—')}</dd></div>
@@ -605,6 +647,10 @@ VIEWS.settings = {
         ${item('data-act="pushSetup"', 'bell', 'إشعارات هالجهاز', esc(p.text), p.ok ? '<span class="ok-t">مفعّلة</span>' : '<span class="warn-t">مش مفعّلة</span>')}
         ${item('data-act="testLocal"', 'send', 'جرّب إشعار هلأ', 'بيطلعلك إشعار على هالجهاز عشان تتأكد إنه شغّال')}
         ${own ? item('data-go="club"', 'clock', 'موعد الإشعار اليومي', 'كل يوم ' + hourLabel(S.settings.notifyHour) + ' · قبل الانتهاء بـ' + U.daysWord(S.settings.alertDays) + (n && n.lastRunAt ? ' · آخر إرسال ' + ago(n.lastRunAt) : '')) : ''}
+      </div></div>
+      <div class="group"><h3>الحضور الذاتي</h3><div class="list">
+        ${item('data-go="door"', 'qr', 'شاشة الحضور وكود الباب', S.meta.door && S.meta.door.key ? 'مفعّل · ' + (S.bindings.length ? 'الجوالات المربوطة: ' + S.bindings.length : 'ما في جوالات مربوطة لسا') : (own ? 'مش مفعّل لسا. اضغط لتفعّله' : 'مش مفعّل لسا'))}
+        ${S.links.length ? item('data-act="links"', 'device', 'طلبات ربط الجوال', 'مشتركين بيستنوا موافقتك', `<span class="warn-t">${S.links.length}</span>`) : ''}
       </div></div>
       ${own ? `<div class="group"><h3>النادي</h3><div class="list">
         ${item('data-go="club"', 'tag', 'الأسعار والكباتن', S.settings.offers.length + ' عروض · ' + S.settings.captains.length + ' كباتن')}
@@ -780,6 +826,13 @@ VIEWS.dev = {
         ${S.meta && S.meta.testRequest ? `<div class="hint">آخر طلب تجربة: ${ago(new Date(S.meta.testRequest.at).toISOString())}${n.lastTestAt && n.lastTestAt >= S.meta.testRequest.at ? ' · انبعت ✓' : ' · بيستنى السيرفر (لحد ساعة)'}</div>` : ''}
         ${S.subs ? `<div class="hint">الأجهزة المسجّلة للإشعارات: ${S.subs.length}${S.subs.length ? ' — ' + S.subs.map(x => esc((x.name || '') + ' · ' + (x.device || ''))).join('، ') : ''}</div>` : ''}
       </div></div>
+      <div class="group"><h3>الحضور الذاتي (NFC و QR)</h3><div class="card pad fm">
+        <div class="hint">كود الباب: ${S.meta.door && S.meta.door.key ? 'مفعّل ✓' : 'مش مفعّل'} · جوالات مربوطة: ${S.bindings.length} · طلبات: ${S.links.length} · حضور اليوم: ${S.ins.length} · بانتظار الدمج: ${S.unmerged.length}</div>
+        <p class="hint">جرّب كأنه مشترك سجّل حضوره من جواله: بيطلع على شاشة الحضور وبينضاف لسجله.</p>
+        <select class="in" id="simMem">${S.members.filter(m => !m.archived).slice().sort((a, b) => (bindingsOf(b.id).length - bindingsOf(a.id).length) || a._n.localeCompare(b._n, 'ar')).slice(0, 300).map(m => `<option value="${esc(m.id)}">${bindingsOf(m.id).length ? '📱 ' : ''}${esc(m.name)}</option>`).join('')}</select>
+        <div class="btn-row"><button class="btn sm" data-act="simSelf" data-via="nfc">${ic('nfc', 20)} حضور NFC</button><button class="btn sm" data-act="simSelf" data-via="qr">${ic('qr', 20)} حضور QR</button></div>
+        <a class="btn sm" href="checkin.html?demo=1" target="_blank" rel="noopener">${ic('device', 20)} افتح صفحة المشترك (نسخة تجربة)</a>
+      </div></div>
       <div class="group"><h3>محاكاة التاريخ</h3><div class="card pad fm">
         <p class="hint">خلّي التطبيق يتصرف كأنه اليوم تاريخ ثاني، عشان تشوف مين بيطلع بالتذكيرات وشو بيكون إشعار الصبح. بتنطبق على هالجهاز بس لحد ما تسكّر التطبيق.</p>
         <div class="btn-row"><input class="in" type="date" id="simDate" value="${esc(today())}"><button class="btn sm" data-act="simSet" style="height:54px">طبّق</button></div>
@@ -799,6 +852,261 @@ VIEWS.dev = {
       </div></div>`;
   }
 };
+
+/* =========================================================
+   الحضور الذاتي: المشترك بيسجّل من جواله (ستيكر NFC أو كود QR على الباب)
+   ========================================================= */
+const VIA = { nfc: 'NFC', qr: 'كود QR', staff: 'الاستقبال' };
+function toMs(at) {
+  if (!at) return 0;
+  if (typeof at.toMillis === 'function') return at.toMillis();
+  if (typeof at === 'number') return at;
+  const n = Date.parse(at); return isNaN(n) ? 0 : n;
+}
+const bindingsOf = id => S.bindBy[id] || [];
+// بطاقة المشترك (اللي بتطلع على جواله) بتتحدّث بس إذا عنده جوال مربوط
+const cardIf = (id, m) => bindingsOf(id).length ? U.cardOf(m, S.settings) : null;
+const doorKey = () => (S.meta && S.meta.door && S.meta.door.key) || '';
+function checkinURL(via) {
+  const base = location.href.split('#')[0].split('?')[0].replace(/[^/]*$/, '');
+  return base + 'checkin.html?' + (S.store.mode === 'demo' ? 'demo=1&' : '') + 'd=' + encodeURIComponent(doorKey()) + '&v=' + via;
+}
+function doCheckIn(m, t, on) {
+  const v = new Set(U.visitsOf(m)); if (on) v.add(t); else v.delete(t);
+  return S.store.checkIn(m.id, t, on, cardIf(m.id, Object.assign({}, m, { visits: Array.from(v).sort() })), { uid: S.user.uid, byName: S.user.name });
+}
+function selfRefresh() {
+  if (!S.route || !S.user) return;
+  const n = S.route.name;
+  if (n === 'door') VIEWS.door.update();
+  else if (n === 'home') VIEWS.home.update();
+  else if (n === 'member' || n === 'settings' || n === 'dev') { const y = window.scrollY; render(); window.scrollTo(0, y); }
+  if (S.sheetKind === 'links') drawLinks();
+}
+// حضور اليوم (بيتبدّل لحاله مع تغيّر اليوم)
+function watchToday() {
+  if (!S.store || !S.user) return;
+  const d = today();
+  if (S.insDate === d && S.insUn) return;
+  if (S.insUn) { try { S.insUn(); } catch (e) {} }
+  S.insDate = d; S.ins = []; S.insReady = false;
+  S.insUn = S.store.watchCheckinsOn(d, (list, added) => {
+    S.ins = list || [];
+    if (S.insReady) added.forEach(id => {
+      const x = S.ins.find(y => y.id === id);
+      if (x && x.via !== 'staff' && Date.now() - (toMs(x.at) || Date.now()) < 3 * 60e3) announce(x);
+    });
+    S.insReady = true;
+    selfRefresh();
+  });
+}
+// الحضور اللي سجّله المشترك من جواله بينضاف لسجله، من أول جهاز موظف فاتح التطبيق
+let mergeBusy = false;
+function mergeSelf() {
+  if (mergeBusy || !S.unmerged.length || !S.membersLoaded || !S.online || !S.user) return;
+  mergeBusy = true;
+  setTimeout(async () => {
+    const list = S.unmerged.slice(0, 120), dates = {};
+    list.forEach(x => { if (S.byId[x.memberId]) (dates[x.memberId] = dates[x.memberId] || []).push(x.date); });
+    const done = new Set();
+    const items = list.map(x => {
+      const m = S.byId[x.memberId];
+      let card = null;
+      if (m && !done.has(m.id)) { done.add(m.id); card = cardIf(m.id, Object.assign({}, m, { visits: Array.from(new Set(U.visitsOf(m).concat(dates[m.id]))).sort() })); }
+      return { id: x.id, memberId: x.memberId, date: x.date, exists: !!m, card };
+    });
+    try { if (items.length) await S.store.mergeCheckins(items); }
+    catch (e) { logErr(e, 'merge'); }
+    mergeBusy = false;
+  }, 300 + Math.random() * 1200);
+}
+function announce(x) {
+  const m = S.byId[x.memberId];
+  if (S.route && S.route.name === 'door') { doorFlash(x, m); return; }
+  if (!S.route || !['home', 'members'].includes(S.route.name) || S.sheetOpen) return;
+  const name = m ? U.firstName(m.name) : 'مشترك';
+  toast(name + ' سجّل حضوره من جواله (' + (VIA[x.via] || '') + ') ✓', m ? { label: 'ملفه', fn: () => go('member', { id: m.id }) } : null);
+}
+function doorFlash(x, m) {
+  S.flashQ.push({ x, m });
+  if (S.flashQ.length === 1) showFlash();
+}
+function showFlash() {
+  const it = S.flashQ[0]; if (!it) return;
+  const m = it.m, name = m ? m.name : 'مشترك', d = m ? dl(m) : NaN, s = m ? st(m) : 'active';
+  const line = isNaN(d) ? '' : d < 0 ? 'اشتراكه منتهي' : d === 0 ? 'اليوم آخر يوم باشتراكه' : U.remainPhrase(d) + ' باشتراكه';
+  const el = document.createElement('div');
+  el.className = 'door-flash'; el.dir = 'rtl'; el.setAttribute('role', 'status');
+  el.innerHTML = `<div class="df-in">${avHTML({ name }, 'st-' + s)}<h2>أهلاً ${esc(U.firstName(name))}</h2><p>${esc(name)}</p>
+    <span class="tag st-${s}" style="margin-top:8px">${esc(line || 'حضور مسجّل')}</span><small class="hint" style="justify-content:center;margin-top:6px">${ic(it.x.via, 16)} سجّل من جواله · ${esc(VIA[it.x.via] || '')}</small></div>`;
+  document.body.appendChild(el);
+  if (navigator.vibrate) try { navigator.vibrate(20); } catch (e) {}
+  const close = () => { if (el.classList.contains('out')) return; el.classList.add('out'); setTimeout(() => { el.remove(); S.flashQ.shift(); showFlash(); }, 300); };
+  el.addEventListener('click', close);
+  setTimeout(close, S.flashQ.length > 1 ? 1800 : 3200);
+}
+async function keepAwake(on) {
+  try {
+    if (on && !S.wake && 'wakeLock' in navigator && document.visibilityState === 'visible') {
+      S.wake = await navigator.wakeLock.request('screen');
+      S.wake.addEventListener('release', () => { S.wake = null; });
+    } else if (!on && S.wake) { const w = S.wake; S.wake = null; await w.release(); }
+  } catch (e) {}
+}
+
+/* ---------- كود QR ---------- */
+let qrLoad = null;
+function loadQR() {
+  if (window.qrcode) return Promise.resolve(window.qrcode);
+  if (!qrLoad) qrLoad = new Promise((res, rej) => {
+    const sc = document.createElement('script');
+    sc.src = 'qr.js?v=' + encodeURIComponent(CONFIG.version);
+    sc.onload = () => window.qrcode ? res(window.qrcode) : rej(new Error('qr'));
+    sc.onerror = () => { qrLoad = null; rej(new Error('qr')); };
+    document.head.appendChild(sc);
+  });
+  return qrLoad;
+}
+async function qrSVG(text) {
+  const qrcode = await loadQR();
+  const q = qrcode(0, 'M'); q.addData(text); q.make();
+  const n = q.getModuleCount(); let d = '';
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (q.isDark(r, c)) d += `M${c} ${r}h1v1h-1z`;
+  return `<svg viewBox="-2 -2 ${n + 4} ${n + 4}" shape-rendering="crispEdges" role="img" aria-label="كود تسجيل الحضور"><rect x="-2" y="-2" width="${n + 4}" height="${n + 4}" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
+}
+
+/* ---------- شاشة الحضور ---------- */
+VIEWS.door = {
+  html() {
+    const own = isOwner();
+    if (!doorKey()) return pagebar('شاشة الحضور') + `
+      <div class="pf-head mt"><span class="bub" style="width:84px;height:84px;border-radius:28px;display:grid;place-items:center;background:var(--gold-soft);color:var(--gold-text)">${ic('qr', 40, 1.8)}</span>
+        <h1>الحضور من جوال المشترك</h1><p class="hint" style="justify-content:center;text-align:center">المشترك بيمسح كود على الباب أو بيقرّب جواله من ستيكر NFC، وبيسجّل حضوره ببصمته. وإنتو بتضلّوا تقدروا تسجّلوا الحضور من التطبيق متل ما هو.</p></div>
+      <ol class="install-steps mt">
+        <li class="card">${own ? 'اضغط «فعّل» تحت، وبيطلع كود QR خاص بالنادي.' : 'المالك بيفعّلها من هالصفحة على جهازه.'}</li>
+        <li class="card">اطبع الكود وعلّقه على الباب، أو اعرض هالشاشة على تابلت الاستقبال.</li>
+        <li class="card">(اختياري) اكتب رابط الحضور على ستيكر NFC ببرنامج NFC Tools المجاني.</li>
+        <li class="card">أول مرة، كل مشترك بيكتب رقمه وإنتو بتوافقوا. بعدها بيسجّل لحاله.</li>
+      </ol>
+      ${own ? `<div class="preview-note mt"><b>قبل ما تفعّل</b>لازم تكون فعّلت تسجيل الدخول «Anonymous» بـ Firebase وحدّثت قواعد الحماية (الخطوات بدليل التشغيل).</div>
+        <button class="btn gold block mt" data-act="doorOn">${ic('qr')} فعّل الحضور الذاتي</button>` : ''}`;
+    return pagebar('شاشة الحضور', `<button class="iconbtn ghost" data-act="doorFull" aria-label="شاشة كاملة">${ic('expand', 24)}</button>`) + `
+      <div class="door mt">
+        <div class="card door-qr"><div class="qr" data-slot="qr"><span class="hint">جاري تجهيز الكود…</span></div>
+          <h2>سجّل حضورك من جوالك</h2><p>امسح الكود بكاميرا الجوال، أو قرّب جوالك من ستيكر NFC</p><span class="door-live">مباشر</span></div>
+        <div data-slot="dlinks"></div>
+        <div class="metrics" data-slot="dstats"></div>
+        <section class="sec"><div class="sec-h"><h2>حضور اليوم</h2><span class="cnt" data-slot="dcount"></span></div><div data-slot="dfeed"></div></section>
+        <div class="group"><h3>الكود والستيكر</h3><div class="list">
+          <button class="item" data-act="doorPrint"><span class="bub">${ic('print', 22)}</span><span class="tx"><b>اطبع ورقة الباب</b><small>كود QR كبير مع اسم النادي</small></span><span class="end">${ic('chev', 20)}</span></button>
+          <button class="item" data-act="doorNfc"><span class="bub">${ic('nfc', 22)}</span><span class="tx"><b>انسخ رابط ستيكر NFC</b><small>الصقه ببرنامج NFC Tools ← Write ← URL</small></span><span class="end">${ic('copy', 20)}</span></button>
+          <button class="item" data-act="doorQrLink"><span class="bub">${ic('link', 22)}</span><span class="tx"><b>انسخ رابط الكود</b><small>إذا بدك تعمل الكود بتصميمك</small></span><span class="end">${ic('copy', 20)}</span></button>
+          ${own ? `<button class="item red" data-act="doorRotate"><span class="bub">${ic('renew', 22)}</span><span class="tx"><b>غيّر كود الباب</b><small>إذا انتشرت صورة الكود برّا النادي. الكود القديم والستيكر بيوقفوا</small></span><span class="end">${ic('chev', 20)}</span></button>` : ''}
+        </div></div>
+        <div class="preview-note mt"><b>كيف بتشتغل؟</b>أول مرة المشترك بيكتب رقمه وبيوصلكم طلب هون، وافقوا عليه وهو قدامكم. بعدها كل يوم بيمسح الكود وبيحط بصمته، وبيطلع اسمه على هالشاشة. كل جوال بيسجّل لصاحبه بس، مرة وحدة باليوم.</div>
+      </div>`;
+  },
+  mount(r, root) {
+    if (!doorKey()) return;
+    const box = $('[data-slot="qr"]', root), url = checkinURL('qr');
+    qrSVG(url).then(svg => { if (box.isConnected) box.innerHTML = svg; }).catch(() => { if (box.isConnected) box.innerHTML = '<span class="hint">ما قدرنا نرسم الكود. حدّث الصفحة.</span>'; });
+    this.update();
+  },
+  update() {
+    const root = $('#screen'); if (!root || !doorKey()) return;
+    const items = S.ins.slice().sort((a, b) => (toMs(b.at) || Date.now()) - (toMs(a.at) || Date.now()));
+    const self = items.filter(x => x.via !== 'staff').length;
+    slot(root, 'dstats', `<div class="card metric"><small>حضروا اليوم</small><b>${items.length}</b><span>${esc(U.fmtShort(today()))}</span></div>
+      <div class="card metric"><small>من جوالهم</small><b>${self}</b><span>NFC و QR</span></div>
+      <div class="card metric"><small>جوالات مربوطة</small><b>${S.bindings.length}</b><span>مشترك</span></div>`);
+    slot(root, 'dlinks', linksBannerHTML());
+    slot(root, 'dcount', items.length ? String(items.length) : '');
+    const feed = $('[data-slot="dfeed"]', root); if (!feed) return;
+    const seen = S.feedSeen || (S.feedSeen = new Map()), now = Date.now();
+    const first = !S.feedInit; if (S.insReady) S.feedInit = true;
+    const html = items.length ? `<ul class="card door-feed">${items.slice(0, 100).map(x => {
+      const m = S.byId[x.memberId], name = m ? m.name : 'مشترك محذوف', isNew = !first && (!seen.has(x.id) || now - seen.get(x.id) < 1500);
+      const d = m ? dl(m) : NaN, at = toMs(x.at) || Date.now();
+      const sub = clock(new Date(at).toISOString()) + (isNaN(d) ? '' : ' · ' + (d < 0 ? 'منتهي' : U.remainPhrase(d)));
+      return `<li class="${isNew ? 'new' : ''}" ${m ? `data-act="open" data-id="${esc(m.id)}" role="button" tabindex="0"` : ''}>${avHTML({ name }, m ? 'st-' + st(m) : '')}<div class="who"><b>${esc(name)}</b><small>${esc(sub)}</small></div><span class="via ${esc(x.via)}">${x.via !== 'staff' ? ic(x.via, 14) : ''}${esc(VIA[x.via] || '')}</span></li>`;
+    }).join('')}</ul>` : `<div class="card">${emptyHTML('cal', 'لسا ما حدا سجّل حضوره اليوم', 'أول ما حدا يمسح الكود أو تسجّلوا حضوره من التطبيق بيطلع هون.')}</div>`;
+    items.forEach(x => { if (!seen.has(x.id)) seen.set(x.id, first ? 0 : now); });
+    if (feed.innerHTML !== html) feed.innerHTML = html;
+  }
+};
+function linksBannerHTML() {
+  if (!S.links.length) return '';
+  const r = S.links[0], ms = linkMatches(r);
+  const who = (ms.length === 1 ? esc(ms[0].name) + ' · ' : '') + `<span class="ltr">${esc(U.prettyPhone(r.phone))}</span>`;
+  return `<button class="alert-card mt" data-act="links"><span class="bub">${ic('device', 26)}</span><span class="tx"><b>${S.links.length === 1 ? 'طلب ربط جوال' : S.links.length + ' طلبات ربط جوال'}</b><small>${who}${S.links.length > 1 ? ' وغيره' : ''}</small></span>${ic('chev', 22)}</button>`;
+}
+function doorStripHTML() {
+  if (!doorKey()) return '';
+  const self = S.ins.filter(x => x.via !== 'staff').length;
+  return `<button class="alert-card mt" data-go="door" style="background:var(--surface)"><span class="bub" style="background:var(--surface-2);color:var(--gold-text)">${ic('qr', 26)}</span><span class="tx"><b>شاشة الحضور</b><small>${self ? self + ' سجّلوا من جوالهم اليوم' : 'كود الباب والحضور المباشر'}</small></span>${ic('chev', 22)}</button>`;
+}
+function bindSectionHTML(m) {
+  const bs = bindingsOf(m.id);
+  if (!bs.length && !doorKey()) return '';
+  return `<section class="sec"><div class="sec-h"><h2>جوال الحضور</h2></div><div class="card pad">${bs.length
+    ? bs.map(b => `<div style="display:flex;align-items:center;gap:12px">${ic('device', 24)}<div style="flex:1;min-width:0;line-height:1.4"><b>${esc(b.device || 'جوال')}</b><small style="display:block;color:var(--muted)">${b.at ? 'انربط ' + esc(U.fmtShort(String(b.at).slice(0, 10))) : ''}${b.byName ? ' · وافق ' + esc(b.byName) : ''}</small></div><button class="btn sm red" data-act="unbind" data-uid="${esc(b.uid)}" data-id="${esc(m.id)}">إلغاء الربط</button></div>`).join('<hr style="border:0;border-top:1px solid var(--line-2);margin:12px 0">')
+    : `<p class="hint" style="margin:0">ما ربط جواله لسا. بيمسح كود الباب أو ستيكر NFC، بيكتب رقمه، وبتوافقوا من التطبيق.</p>`}</div></section>`;
+}
+
+/* ---------- طلبات ربط الجوال ---------- */
+function linkMatches(r) { const p = U.intlPhone(r.phone); return S.members.filter(m => !m.isTest && !m.archived && U.intlPhone(m.phone) === p); }
+function linkReqHTML(r) {
+  const ms = linkMatches(r), t = toMs(r.at);
+  let match;
+  if (!ms.length) match = `<div class="match none">${ic('alert', 20)}<span>ما في مشترك بهالرقم. سجّله كمشترك جديد، أو تأكد من الرقم.</span></div>`;
+  else if (ms.length === 1) { const m = ms[0], d = dl(m); match = `<div class="match">${avHTML(m, 'st-' + st(m))}<div style="flex:1;min-width:0;line-height:1.4"><b>${esc(m.name)}</b><small style="display:block;color:var(--muted)">${esc(isNaN(d) ? '' : d < 0 ? 'اشتراكه منتهي' : U.remainPhrase(d))}</small></div></div>`; }
+  else match = `<div class="match"><span>مين فيهم؟</span><select data-pick="${esc(r.uid)}" aria-label="اختار المشترك">${ms.map(m => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join('')}</select></div>`;
+  const old = ms.length === 1 ? bindingsOf(ms[0].id).filter(b => b.uid !== r.uid) : [];
+  return `<div class="card link-req">
+    <div class="top"><span class="bub">${ic('device', 22)}</span><div><b class="ltr" style="text-align:start">${esc(U.prettyPhone(r.phone))}</b><small>${esc(r.device || 'جوال')}${t ? ' · ' + esc(ago(new Date(t).toISOString())) : ''}</small></div></div>
+    ${match}
+    ${old.length ? `<p class="hint warn" style="margin:0">${ic('info', 16)} مربوط هلأ على ${esc(old.map(b => b.device || 'جوال').join('، '))}. الموافقة بتلغي ربط القديم.</p>` : ''}
+    <div class="btn-row"><button class="btn sm" data-act="linkNo" data-uid="${esc(r.uid)}">رفض</button>${ms.length
+      ? `<button class="btn sm gold" data-act="linkOk" data-uid="${esc(r.uid)}">${ic('check', 20)} وافق</button>`
+      : `<button class="btn sm gold" data-act="linkNew" data-uid="${esc(r.uid)}">${ic('userPlus', 20)} سجّله جديد</button>`}</div>
+  </div>`;
+}
+function drawLinks() {
+  const el = $('[data-slot="linkList"]'); if (!el) return;
+  if (!S.links.length) { S.sheetKind = null; closeSheet(); return; }
+  const key = S.links.map(x => x.uid).join() + '|' + S.bindings.length + '|' + S.members.length;
+  if (el.dataset.k === key) return;
+  el.dataset.k = key;
+  el.innerHTML = S.links.map(linkReqHTML).join('');
+}
+function linksSheet() {
+  if (!S.links.length) { toast('ما في طلبات ربط هلأ'); return; }
+  openSheet({ title: 'طلبات ربط الجوال', sub: 'وافق بس إذا المشترك نفسه قدامك وجواله بإيده', body: '<div class="fm" data-slot="linkList"></div>', onMount() { S.sheetKind = 'links'; drawLinks(); } });
+}
+function approveLink(r, m) {
+  const old = bindingsOf(m.id).map(b => b.uid);
+  S.store.approveLink(r.uid, { memberId: m.id, phone: U.localPhone(r.phone), device: r.device || '', at: nowIso(), byName: S.user.name }, U.cardOf(m, S.settings), old);
+  S.links = S.links.filter(x => x.uid !== r.uid);
+  if (navigator.vibrate) try { navigator.vibrate(15); } catch (e) {}
+  toast('انربط جوال ' + U.firstName(m.name) + ' ✓ صار يقدر يسجّل حضوره لحاله');
+  selfRefresh();
+}
+async function startDoor() {
+  await S.store.saveDoor(U.randomKey(20));
+  toast('انفعّل الحضور الذاتي ✓');
+}
+function printPoster() {
+  qrSVG(checkinURL('qr')).then(svg => {
+    const p = document.createElement('div'); p.className = 'poster'; p.dir = 'rtl';
+    p.innerHTML = `<img src="icons/logo.png" alt=""><h1>سجّل حضورك</h1><p>امسح الكود بكاميرا جوالك، أو قرّب جوالك من ستيكر NFC</p><div class="qr">${svg}</div>
+      <div class="steps"><span>١. امسح الكود</span><span>٢. حط بصمتك</span><span>٣. تمرين موفّق 💪</span></div><p style="font-size:15px;color:#666">${esc(S.settings.gymName)}</p>`;
+    document.body.appendChild(p);
+    const done = () => { p.remove(); window.removeEventListener('afterprint', done); };
+    window.addEventListener('afterprint', done);
+    setTimeout(() => { try { window.print(); } catch (e) { toast('الطباعة ما اشتغلت على هالجهاز'); } setTimeout(done, 60e3); }, 300);
+    if (PREVIEW) toast('الطباعة بتشتغل بالتطبيق الحقيقي');
+  }).catch(() => toast('ما قدرنا نجهّز الكود'));
+}
 
 /* ---------- الدخول ---------- */
 function loginHTML() {
@@ -858,13 +1166,13 @@ function openSheet({ title, sub, body, foot, onMount }) {
   }
   const sh = $('.sheet', w);
   sh.innerHTML = `<div class="grab"></div><div class="sh-h"><div style="flex:1;min-width:0"><h2 id="shTitle">${esc(title)}</h2>${sub ? `<p>${esc(sub)}</p>` : ''}</div><button class="iconbtn ghost" data-close aria-label="إغلاق">${ic('x', 24)}</button></div><div class="sh-b">${body}</div>${foot ? `<div class="sh-f">${foot}</div>` : ''}`;
-  S.sheetOpen = true;
+  S.sheetOpen = true; S.sheetKind = null;
   if (onMount) onMount(sh);
   return sh;
 }
 function doCloseSheet() {
   const w = $('#sheetWrap'); if (!w) return;
-  S.sheetOpen = false;
+  S.sheetOpen = false; S.sheetKind = null;
   w.classList.add('closing');
   document.documentElement.classList.remove('lock');
   setTimeout(() => { if (w.classList.contains('closing')) w.remove(); }, reduceMotion() ? 0 : 290);
@@ -1006,10 +1314,11 @@ function memberForm(m, preset) {
         let id;
         if (editing) {
           if (m.endDate !== data.endDate) data.remindKey = null;
-          S.store.updateMember(m.id, data); id = m.id;
+          S.store.updateMember(m.id, data, cardIf(m.id, Object.assign({}, m, data))); id = m.id;
         } else {
           Object.assign(data, { createdAt: now, createdBy: S.user.uid, createdByName: who, periodByName: who, periodAt: now, history: [], visits: [], remindKey: null });
           id = S.store.addMember(data);
+          if (preset.link) approveLink(preset.link, Object.assign({ id }, data));
           const send = $('#f-wa', sh).checked;
           LS.set('sendConfirm', send);
           if (send && data.phone) openExternal(U.waLink(data.phone, U.fillTemplate('confirm', data, S.settings, today())));
@@ -1045,7 +1354,7 @@ function renewForm(m) {
         const hist = (Array.isArray(m.history) ? m.history.slice() : []);
         hist.push({ offer: m.offer || '', offerId: m.offerId || '', startDate: m.startDate || '', endDate: m.endDate || '', price: m.price == null ? null : m.price, captain: m.captain || '', byName: m.periodByName || m.createdByName || '', at: m.periodAt || m.createdAt || '' });
         const data = Object.assign({}, r.data, { history: hist.slice(-80), remindKey: null, periodByName: who, periodAt: now, updatedAt: now, updatedByName: who });
-        S.store.updateMember(m.id, data);
+        S.store.updateMember(m.id, data, cardIf(m.id, Object.assign({}, m, data)));
         const send = $('#r-wa', sh).checked; LS.set('sendConfirm', send);
         if (send) openExternal(U.waLink(m.phone, U.fillTemplate('confirm', Object.assign({}, m, data), S.settings, today())));
         closeSheet();
@@ -1102,12 +1411,12 @@ const ACTIONS = {
   checkin: el => {
     const m = S.byId[el.dataset.id]; if (!m) return;
     const on = !visitedToday(m), t = today();
-    S.store.checkIn(m.id, t, on);
+    doCheckIn(m, t, on);
     if (navigator.vibrate) try { navigator.vibrate(on ? 18 : 8); } catch (e) {}
     if (!on) { toast('انشال حضور ' + U.firstName(m.name)); return; }
     const d = dl(m);
     if (d < 0) toast('سجّلنا الحضور، بس اشتراك ' + U.firstName(m.name) + ' منتهي من ' + U.daysWord(-d), { label: 'جدّد', fn: () => renewForm(S.byId[m.id] || m) });
-    else toast('حضور ' + U.firstName(m.name) + ' ✓' + (d <= S.settings.alertDays && !U.isShort(m) ? ' · ' + U.remainPhrase(d) : ''), { label: 'تراجع', fn: () => S.store.checkIn(m.id, t, false) });
+    else toast('حضور ' + U.firstName(m.name) + ' ✓' + (d <= S.settings.alertDays && !U.isShort(m) ? ' · ' + U.remainPhrase(d) : ''), { label: 'تراجع', fn: () => doCheckIn(S.byId[m.id] || m, t, false) });
   },
   wa: el => {
     const id = el.dataset.id, kind = el.dataset.kind;
@@ -1121,7 +1430,7 @@ const ACTIONS = {
   toggleDone: () => { S.showDone = !S.showDone; VIEWS.reminders.update(); },
   del: el => {
     const m = S.byId[el.dataset.id]; if (!m) return;
-    confirmSheet({ title: 'حذف ' + m.name + '؟', text: 'رح ينحذف مع كل سجل اشتراكاته وحضوره، وما في رجعة. إذا بدك تحتفظ فيه، نزّل نسخة احتياطية أول.', okLabel: 'احذف نهائياً', danger: true, onOk: () => { S.store.deleteMember(m.id); back(); toast('انحذف ' + U.firstName(m.name)); } });
+    confirmSheet({ title: 'حذف ' + m.name + '؟', text: 'رح ينحذف مع كل سجل اشتراكاته وحضوره، وما في رجعة. إذا بدك تحتفظ فيه، نزّل نسخة احتياطية أول.', okLabel: 'احذف نهائياً', danger: true, onOk: () => { S.store.deleteMember(m.id, bindingsOf(m.id).map(b => b.uid)); back(); toast('انحذف ' + U.firstName(m.name)); } });
   },
   pushSetup: () => enablePush(),
   testLocal: () => localNotify('إشعار تجريبي ✓', 'الإشعارات شغّالة على هالجهاز', 'test-local'),
@@ -1145,9 +1454,9 @@ const ACTIONS = {
   },
   devLock: () => { LS.set('dev', false); tab('settings'); },
   runTests: () => { S.devTests = runAllTests(); render(); },
-  simSet: () => { const v = $('#simDate').value; if (U.parseD(v)) { S.simToday = v === U.todayStr() ? null : v; SS.set('today', S.simToday); render(); } },
-  simAdd: el => { S.simToday = U.addDays(today(), +el.dataset.d); SS.set('today', S.simToday); render(); },
-  simOff: () => { S.simToday = null; SS.del('today'); render(); },
+  simSet: () => { const v = $('#simDate').value; if (U.parseD(v)) { S.simToday = v === U.todayStr() ? null : v; SS.set('today', S.simToday); watchToday(); render(); } },
+  simAdd: el => { S.simToday = U.addDays(today(), +el.dataset.d); SS.set('today', S.simToday); watchToday(); render(); },
+  simOff: () => { S.simToday = null; SS.del('today'); watchToday(); render(); },
   testAdd: () => { addTestMembers(); toast('انضاف 15 مشترك تجريبي'); },
   testDel: () => {
     const ids = S.members.filter(m => m.isTest).map(m => m.id);
@@ -1229,7 +1538,9 @@ function saveClub() {
     gymName: $('#c-name').value.trim() || 'الأمير جيم', alertDays: Number($('#c-alert').value), notifyHour: Number($('#c-hour').value),
     offers, captains: d.captains.slice()
   });
+  const cardsChanged = s.gymName !== S.settings.gymName || s.alertDays !== S.settings.alertDays;
   S.store.saveSettings(s); S.settings = U.mergeSettings(s);
+  if (cardsChanged) Object.keys(S.bindBy).forEach(id => { const m = S.byId[id]; if (m) S.store.saveCard(id, U.cardOf(m, S.settings)); });
   toast('انحفظت الإعدادات ✓'); back();
 }
 function changePassForm() {
@@ -1276,6 +1587,37 @@ function addStaffForm(name, user) {
   });
 }
 ACTIONS.copyCreds = el => copyText(el.dataset.t, 'انسخت بيانات الدخول');
+Object.assign(ACTIONS, {
+  links: () => linksSheet(),
+  linkOk: el => {
+    const r = S.links.find(x => x.uid === el.dataset.uid); if (!r) return;
+    const pick = $(`[data-pick="${el.dataset.uid}"]`), ms = linkMatches(r);
+    const m = pick ? S.byId[pick.value] : ms[0]; if (!m) return;
+    approveLink(r, m);
+  },
+  linkNo: el => { const uid = el.dataset.uid; S.store.rejectLink(uid); S.links = S.links.filter(x => x.uid !== uid); toast('انرفض الطلب'); selfRefresh(); },
+  linkNew: el => {
+    const r = S.links.find(x => x.uid === el.dataset.uid); if (!r) return;
+    S.sheetKind = null;
+    closeSheet().then(() => memberForm(null, { phone: U.localPhone(r.phone), link: r }));
+  },
+  unbind: el => {
+    const m = S.byId[el.dataset.id], uid = el.dataset.uid;
+    confirmSheet({ title: 'إلغاء ربط الجوال؟', text: `${m ? esc(U.firstName(m.name)) + ' ما رح يقدر' : 'ما رح يقدر'} يسجّل حضوره من هالجوال، لحد ما يرجع يطلب ربط وتوافقوا.`, okLabel: 'إلغاء الربط', danger: true, onOk: () => { S.store.unbind(uid); toast('انلغى ربط الجوال'); } });
+  },
+  doorOn: () => { if (isOwner()) startDoor().catch(e => toast(e && e.code === 'permission-denied' ? 'حدّث قواعد الحماية بـ Firebase أول (الخطوات بدليل التشغيل)' : errText(e))); },
+  doorRotate: () => confirmSheet({ title: 'تغيير كود الباب؟', text: 'الكود المطبوع وستيكر NFC الحاليين رح يوقفوا. لازم تطبع الورقة من جديد وتعيد كتابة الستيكر. الجوالات المربوطة بتضل مربوطة.', okLabel: 'غيّر الكود', danger: true,
+    onOk: () => S.store.saveDoor(U.randomKey(20)).then(() => toast('تغيّر الكود ✓ اطبعه من جديد')).catch(e => toast(errText(e))) }),
+  doorPrint: () => printPoster(),
+  doorNfc: () => copyText(checkinURL('nfc'), 'انسخ ✓ افتح NFC Tools ← Write ← Add a record ← URL والصقه'),
+  doorQrLink: () => copyText(checkinURL('qr'), 'انسخ رابط الكود ✓'),
+  doorFull: () => { try { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen(); } catch (e) {} },
+  simSelf: el => {
+    const id = ($('#simMem') || {}).value; if (!id || !S.byId[id]) return;
+    S.store.simulateCheckin(id, today(), el.dataset.via);
+    toast('انبعت حضور تجريبي لـ' + U.firstName(S.byId[id].name) + '. افتح شاشة الحضور', { label: 'افتحها', fn: () => go('door') });
+  }
+});
 
 function addTestMembers() {
   const names = ['تجربة أحمد', 'تجربة لين', 'تجربة سامي', 'تجربة رهف', 'تجربة باسل', 'تجربة جود', 'تجربة كريم', 'تجربة تالا', 'تجربة فارس', 'تجربة ميس', 'تجربة زيد', 'تجربة غلا', 'تجربة مالك', 'تجربة ريم', 'تجربة عمرو'];

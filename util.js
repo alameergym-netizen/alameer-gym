@@ -254,6 +254,37 @@ export function fillTemplate(kind, m, s, today) {
   return t.replace(/\{([^{}]+)\}/g, (all, k) => Object.prototype.hasOwnProperty.call(map, k.trim()) ? map[k.trim()] : all);
 }
 
+/* ---------------- الحضور الذاتي (NFC و QR) ---------------- */
+// النادي بعمّان: تاريخ اليوم دايماً بتوقيت الأردن، حتى لو ساعة الجوال على منطقة ثانية
+export const GYM_TZ = 'Asia/Amman';
+export function ammanToday(date) { return dateInZone(date || new Date(), GYM_TZ); }
+export function checkinId(memberId, date) { return memberId + '_' + date; }
+export function randomKey(n) {
+  const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+  const len = n || 20, out = [];
+  const g = (typeof crypto !== 'undefined' && crypto.getRandomValues) ? crypto.getRandomValues(new Uint32Array(len)) : Array.from({ length: len }, () => Math.floor(Math.random() * 4294967296));
+  for (let i = 0; i < len; i++) out.push(abc[g[i] % abc.length]);
+  return out.join('');
+}
+// بطاقة المشترك اللي بتظهر على جواله: بدون رقم، بدون ملاحظات الموظفين، بدون مبالغ
+export function cardOf(m, s) {
+  return {
+    name: m.name || '', section: m.section || '', offer: m.offer || '',
+    startDate: m.startDate || '', endDate: m.endDate || '', captain: m.captain || '',
+    subs: (Array.isArray(m.history) ? m.history.length : 0) + 1,
+    visits: visitsOf(m).slice(-400),
+    gym: (s && s.gymName) || 'الأمير جيم', alertDays: (s && s.alertDays) || 5,
+    updatedAt: new Date().toISOString()
+  };
+}
+export function deviceLabel(ua) {
+  ua = String(ua || '');
+  const os = /iPhone|iPad|iPod/.test(ua) ? 'آيفون' : /Android/.test(ua) ? 'أندرويد' : /Windows/.test(ua) ? 'ويندوز' : /Mac/.test(ua) ? 'ماك' : 'جهاز';
+  const m = /Android [\d.]+; ([^;)]+?)(?: Build|\))/.exec(ua);
+  const model = m && m[1] && !/^K$|wv/.test(m[1]) ? ' · ' + m[1].trim().slice(0, 30) : '';
+  return (os + model).slice(0, 60);
+}
+
 /* ---------------- اختبارات ذاتية (أدوات المطوّر) ---------------- */
 export function selfTests() {
   const s = defaultSettings();
@@ -294,5 +325,12 @@ export function selfTests() {
     const txt = fillTemplate('soon', { name: 'محمد العلي', startDate: '2026-10-08', endDate: '2026-11-08', offer: 'شهر' }, s, today);
     return txt.includes('محمد') && txt.includes('8 تشرين الثاني 2026') && txt.includes('باقي 5 أيام') ? true : txt;
   });
+  t('تاريخ عمّان: 22:30 UTC يعني اليوم اللي بعده', () => eq(ammanToday(new Date('2026-11-26T22:30:00Z')), '2026-11-27'));
+  t('رقم سجل الحضور', () => eq(checkinId('abc123', '2026-11-26'), 'abc123_2026-11-26'));
+  t('بطاقة المشترك ما فيها ملاحظات ولا رقم', () => {
+    const c = cardOf({ name: 'محمد العلي', phone: '0791112233', notes: 'سري', startDate: '2026-11-01', endDate: '2026-12-01', visits: ['2026-11-02', 'x'], history: [{}] }, s);
+    return !('notes' in c) && !('phone' in c) && c.subs === 2 && c.visits.length === 1 && c.gym === s.gymName ? true : JSON.stringify(c);
+  });
+  t('كود الباب عشوائي وطويل', () => { const a = randomKey(), b = randomKey(); return a.length >= 16 && a !== b && /^[A-Za-z0-9]+$/.test(a) ? true : a; });
   return T;
 }

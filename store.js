@@ -1,7 +1,7 @@
 // store.js — طبقة البيانات. نفس الواجهة لنسختين:
 //  • firebase: البيانات على Firestore (كلاود + مزامنة + بتشتغل بدون نت وبتتزامن بعدين)
 //  • demo: نسخة تجربة، البيانات على الجهاز بس (localStorage)
-import { defaultSettings, addDays, addMonths, todayStr } from './util.js';
+import { defaultSettings, addDays, addMonths, todayStr, checkinId } from './util.js';
 
 export async function createStore(CONFIG, opts = {}) {
   const useFirebase = !opts.forceDemo && CONFIG.firebase && CONFIG.firebase.apiKey;
@@ -89,15 +89,49 @@ async function firebaseStore(CONFIG) {
       const out = {};
       const u1 = F.onSnapshot(F.doc(db, 'meta', 'notify'), s => { out.notify = s.exists() ? s.data() : null; cb(out); }, () => {});
       const u2 = F.onSnapshot(F.doc(db, 'meta', 'testRequest'), s => { out.testRequest = s.exists() ? s.data() : null; cb(out); }, () => {});
-      return () => { u1(); u2(); };
+      const u3 = F.onSnapshot(F.doc(db, 'meta', 'door'), s => { out.door = s.exists() ? s.data() : null; cb(out); }, () => {});
+      return () => { u1(); u2(); u3(); };
     },
     watchPushSubs(cb) { return F.onSnapshot(F.collection(db, 'pushSubs'), s => cb(s.docs.map(d => Object.assign({}, d.data(), { id: d.id }))), () => cb(null)); },
 
     newId() { return F.doc(F.collection(db, 'members')).id; },
-    addMember(data, id) { const ref = id ? F.doc(db, 'members', id) : F.doc(F.collection(db, 'members')); fire(F.setDoc(ref, data)); return ref.id; },
-    updateMember(id, patch) { return fire(F.updateDoc(F.doc(db, 'members', id), patch)); },
-    deleteMember(id) { return fire(F.deleteDoc(F.doc(db, 'members', id))); },
-    checkIn(id, day, on) { return fire(F.updateDoc(F.doc(db, 'members', id), { visits: on ? F.arrayUnion(day) : F.arrayRemove(day) })); },
+    // كل تعديل على مشترك عنده جوال مربوط بيحدّث بطاقته كمان (card)، بنفس العملية
+    addMember(data, id, card) {
+      const ref = id ? F.doc(db, 'members', id) : F.doc(F.collection(db, 'members'));
+      const b = F.writeBatch(db);
+      b.set(ref, data);
+      if (card) b.set(F.doc(db, 'cards', ref.id), card);
+      fire(b.commit());
+      return ref.id;
+    },
+    updateMember(id, patch, card) {
+      const b = F.writeBatch(db);
+      b.update(F.doc(db, 'members', id), patch);
+      if (card) b.set(F.doc(db, 'cards', id), card);
+      return fire(b.commit());
+    },
+    deleteMember(id, bindingUids) {
+      const b = F.writeBatch(db);
+      b.delete(F.doc(db, 'members', id));
+      b.delete(F.doc(db, 'cards', id));
+      (bindingUids || []).forEach(u => b.delete(F.doc(db, 'bindings', u)));
+      return fire(b.commit());
+    },
+    checkIn(id, day, on, card, info) {
+      const run = (full) => {
+        const b = F.writeBatch(db);
+        b.update(F.doc(db, 'members', id), { visits: on ? F.arrayUnion(day) : F.arrayRemove(day) });
+        if (full) {
+          if (card) b.set(F.doc(db, 'cards', id), card);
+          const cref = F.doc(db, 'checkins', checkinId(id, day));
+          if (on) b.set(cref, { memberId: id, date: day, at: F.serverTimestamp(), via: 'staff', uid: (info && info.uid) || '', by: (info && info.byName) || '', merged: true });
+          else b.delete(cref);
+        }
+        return b.commit();
+      };
+      // إذا قواعد الحماية لسا قديمة (ما فيها الحضور الذاتي)، الحضور العادي بيضل شغّال
+      return fire(run(true).catch(e => { if (e && e.code === 'permission-denied') return run(false); throw e; }));
+    },
     saveSettings(s) { return fire(F.setDoc(F.doc(db, 'settings', 'main'), s)); },
 
     async createStaff({ name, username, password }) {
@@ -117,6 +151,43 @@ async function firebaseStore(CONFIG) {
     savePushSub(key, data) { return fire(F.setDoc(F.doc(db, 'pushSubs', key), data)); },
     deletePushSub(key) { return fire(F.deleteDoc(F.doc(db, 'pushSubs', key))); },
     requestServerTest(byName) { return fire(F.setDoc(F.doc(db, 'meta', 'testRequest'), { at: Date.now(), byName: byName || '' })); },
+
+    /* ---------- الحضور الذاتي ---------- */
+    watchBindings(cb) { return F.onSnapshot(F.collection(db, 'bindings'), s => cb(s.docs.map(d => Object.assign({}, d.data(), { uid: d.id }))), () => cb([])); },
+    watchLinkRequests(cb) { return F.onSnapshot(F.collection(db, 'linkRequests'), s => cb(s.docs.map(d => Object.assign({}, d.data(), { uid: d.id }))), () => cb([])); },
+    watchCheckinsOn(date, cb) {
+      return F.onSnapshot(F.query(F.collection(db, 'checkins'), F.where('date', '==', date)), s => cb(s.docs.map(d => Object.assign({}, d.data({ serverTimestamps: 'estimate' }), { id: d.id })), s.docChanges().map(c => c.type === 'added' ? c.doc.id : null).filter(Boolean)), () => cb([], []));
+    },
+    watchUnmerged(cb) {
+      return F.onSnapshot(F.query(F.collection(db, 'checkins'), F.where('merged', '==', false)), s => cb(s.docs.map(d => Object.assign({}, d.data(), { id: d.id }))), () => {});
+    },
+    approveLink(uid, data, card, replaceUids) {
+      const b = F.writeBatch(db);
+      (replaceUids || []).filter(u => u !== uid).forEach(u => b.delete(F.doc(db, 'bindings', u)));
+      b.set(F.doc(db, 'bindings', uid), data);
+      b.set(F.doc(db, 'cards', data.memberId), card);
+      b.delete(F.doc(db, 'linkRequests', uid));
+      return fire(b.commit());
+    },
+    rejectLink(uid) { return fire(F.deleteDoc(F.doc(db, 'linkRequests', uid))); },
+    unbind(uid) { return fire(F.deleteDoc(F.doc(db, 'bindings', uid))); },
+    saveCard(id, card) { return fire(F.setDoc(F.doc(db, 'cards', id), card)); },
+    saveDoor(key) { return fire(F.setDoc(F.doc(db, 'meta', 'door'), { key, updatedAt: now() })); },
+    // حضور سجّله المشترك من جواله: بننقله لسجل المشترك (visits) وبنعلّمه إنه انضاف
+    mergeCheckins(items) {
+      const b = F.writeBatch(db);
+      items.slice(0, 120).forEach(x => {
+        if (x.exists) {
+          b.update(F.doc(db, 'members', x.memberId), { visits: F.arrayUnion(x.date) });
+          if (x.card) b.set(F.doc(db, 'cards', x.memberId), x.card);
+        }
+        b.update(F.doc(db, 'checkins', x.id), { merged: true });
+      });
+      return b.commit();
+    },
+    simulateCheckin(memberId, date, via) {
+      return fire(F.setDoc(F.doc(db, 'checkins', checkinId(memberId, date)), { memberId, date, at: F.serverTimestamp(), via: via || 'nfc', uid: 'test', key: 'test', merged: false }));
+    },
 
     async importMembers(list) {
       let n = 0;
@@ -147,11 +218,12 @@ async function firebaseStore(CONFIG) {
    نسخة التجربة (على الجهاز)
    ========================================================= */
 function demoStore() {
-  const KEY = 'ag-demo:v2';
+  const KEY = 'ag-demo:v3';
   let data;
   try { data = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { data = null; }
   if (!data) data = seedDemo();
-  const L = { members: [], settings: [], staff: [], meta: [], user: [], subs: [] };
+  data.bindings = data.bindings || {}; data.links = data.links || {}; data.checkins = data.checkins || {};
+  const L = { members: [], settings: [], staff: [], meta: [], user: [], subs: [], bindings: [], links: [], checkins: [] };
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(data)); } catch (e) {} };
   const emit = (k) => setTimeout(() => {
     if (k === 'members') L.members.forEach(cb => cb(Object.entries(data.members).map(([id, m]) => Object.assign({}, m, { id })), { fromCache: false, pending: false }));
@@ -159,6 +231,9 @@ function demoStore() {
     if (k === 'staff') L.staff.forEach(cb => cb(data.staff));
     if (k === 'meta') L.meta.forEach(cb => cb(data.meta));
     if (k === 'subs') L.subs.forEach(cb => cb(Object.entries(data.subs || {}).map(([id, s]) => Object.assign({}, s, { id }))));
+    if (k === 'bindings') L.bindings.forEach(cb => cb(Object.entries(data.bindings).map(([uid, x]) => Object.assign({}, x, { uid }))));
+    if (k === 'links') L.links.forEach(cb => cb(Object.entries(data.links).map(([uid, x]) => Object.assign({}, x, { uid }))));
+    if (k === 'checkins') L.checkins.forEach(cb => cb(Object.entries(data.checkins).map(([id, x]) => Object.assign({}, x, { id }))));
   }, 0);
   const sub = (k, cb) => { L[k].push(cb); emit(k); return () => { L[k] = L[k].filter(x => x !== cb); }; };
   const commit = (k) => { save(); emit(k); };
@@ -183,11 +258,14 @@ function demoStore() {
     newId: rid,
     addMember(d, id) { id = id || rid(); data.members[id] = d; commit('members'); return id; },
     updateMember(id, patch) { if (data.members[id]) { Object.assign(data.members[id], patch); commit('members'); } return Promise.resolve(); },
-    deleteMember(id) { delete data.members[id]; commit('members'); return Promise.resolve(); },
-    checkIn(id, day, on) {
+    deleteMember(id, uids) { delete data.members[id]; (uids || []).forEach(u => delete data.bindings[u]); commit('members'); commit('bindings'); return Promise.resolve(); },
+    checkIn(id, day, on, card, info) {
       const m = data.members[id]; if (!m) return Promise.resolve();
       const v = new Set(m.visits || []); on ? v.add(day) : v.delete(day); m.visits = Array.from(v);
-      commit('members'); return Promise.resolve();
+      const cid = checkinId(id, day);
+      if (on) data.checkins[cid] = { memberId: id, date: day, at: new Date().toISOString(), via: 'staff', by: (info && info.byName) || '', merged: true };
+      else delete data.checkins[cid];
+      commit('members'); commit('checkins'); return Promise.resolve();
     },
     saveSettings(s) { data.settings = s; commit('settings'); return Promise.resolve(); },
     async createStaff({ name, username }) { data.staff.push({ uid: rid(), name, username, role: 'staff', active: true, createdAt: new Date().toISOString() }); commit('staff'); },
@@ -195,6 +273,35 @@ function demoStore() {
     savePushSub(key, d) { data.subs = data.subs || {}; data.subs[key] = d; commit('subs'); return Promise.resolve(); },
     deletePushSub(key) { if (data.subs) delete data.subs[key]; commit('subs'); return Promise.resolve(); },
     requestServerTest() { data.meta.testRequest = { at: Date.now() }; commit('meta'); return Promise.resolve(); },
+    watchBindings(cb) { return sub('bindings', cb); },
+    watchLinkRequests(cb) { return sub('links', cb); },
+    watchCheckinsOn(date, cb) {
+      let seen = null;
+      return sub('checkins', list => {
+        const day = list.filter(x => x.date === date);
+        const added = seen ? day.filter(x => !seen.has(x.id)).map(x => x.id) : day.map(x => x.id);
+        seen = new Set(day.map(x => x.id));
+        cb(day, added);
+      });
+    },
+    watchUnmerged(cb) { return sub('checkins', list => cb(list.filter(x => x.merged === false))); },
+    approveLink(uid, d, card, replace) { (replace || []).forEach(u => { if (u !== uid) delete data.bindings[u]; }); data.bindings[uid] = d; delete data.links[uid]; commit('bindings'); commit('links'); return Promise.resolve(); },
+    rejectLink(uid) { delete data.links[uid]; commit('links'); return Promise.resolve(); },
+    unbind(uid) { delete data.bindings[uid]; commit('bindings'); return Promise.resolve(); },
+    saveCard() { return Promise.resolve(); },
+    saveDoor(key) { data.meta.door = { key, updatedAt: new Date().toISOString() }; commit('meta'); return Promise.resolve(); },
+    async mergeCheckins(items) {
+      items.forEach(x => {
+        const m = data.members[x.memberId];
+        if (m && x.exists) { const v = new Set(m.visits || []); v.add(x.date); m.visits = Array.from(v); }
+        if (data.checkins[x.id]) data.checkins[x.id].merged = true;
+      });
+      commit('members'); commit('checkins');
+    },
+    simulateCheckin(memberId, date, via) {
+      data.checkins[checkinId(memberId, date)] = { memberId, date, at: new Date().toISOString(), via: via || 'nfc', uid: 'test', merged: false };
+      commit('checkins'); return Promise.resolve();
+    },
     async importMembers(list) { list.forEach(m => { const id = m.id || rid(); const d = Object.assign({}, m); delete d.id; data.members[id] = d; }); commit('members'); return list.length; },
     async deleteMembers(ids) { ids.forEach(id => delete data.members[id]); commit('members'); },
     resetDemo() { try { localStorage.removeItem(KEY); } catch (e) {} }
@@ -247,7 +354,27 @@ function seedDemo() {
       visits, history, createdAt: (history[0] ? history[0].startDate : start) + 'T10:00:00.000Z', createdByName: staffNames[i % 3], remindKey: null
     };
   });
+  // الحضور الذاتي: جوالات مربوطة، طلب ربط بانتظار الموافقة، وحضور اليوم
+  const nowIso = (h, m) => { const d = new Date(); d.setHours(h, m, 0, 0); return d.toISOString(); };
+  const bindings = {
+    'dev-m0': { memberId: 'demo0', phone: '0791112233', device: 'آيفون', at: addDays(t, -20) + 'T09:00:00.000Z', byName: 'جهاد' },
+    'dev-m2': { memberId: 'demo2', phone: '0776543210', device: 'أندرويد · SM-A546E', at: addDays(t, -12) + 'T09:00:00.000Z', byName: 'نور' },
+    'dev-m7': { memberId: 'demo7', phone: '0796665544', device: 'أندرويد · Redmi Note 12', at: addDays(t, -5) + 'T09:00:00.000Z', byName: 'جهاد' }
+  };
+  const links = {
+    'dev-req1': { phone: '0785556677', device: 'آيفون', at: new Date(Date.now() - 90 * 1000).toISOString() }
+  };
+  const checkins = {};
+  const vias = ['nfc', 'qr', 'staff', 'nfc', 'qr'];
+  let n = 0;
+  Object.entries(members).forEach(([id, m]) => {
+    if (!m.visits.includes(t)) return;
+    const via = vias[n % vias.length];
+    checkins[checkinId(id, t)] = { memberId: id, date: t, at: nowIso(6 + n, 5 + (n * 17) % 50), via, merged: true, by: via === 'staff' ? 'جهاد' : '' };
+    n++;
+  });
   return {
+    bindings, links, checkins,
     members,
     settings: S,
     staff: [
@@ -256,7 +383,7 @@ function seedDemo() {
       { uid: 'demo-2', name: 'نور', username: 'noor', role: 'staff', active: true },
       { uid: 'demo-3', name: 'محمود', username: 'mahmoud', role: 'staff', active: true }
     ],
-    meta: {},
+    meta: { door: { key: 'demoDoorKey2026', updatedAt: addDays(t, -20) + 'T09:00:00.000Z' } },
     subs: {}
   };
 }

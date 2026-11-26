@@ -1,5 +1,6 @@
 rules_version = '2';
-// قواعد حماية بيانات الأمير جيم: بس الموظفين المفعّلين بيقدروا يشوفوا أو يعدّلوا.
+// قواعد حماية بيانات الأمير جيم
+// الموظفين المفعّلين بيشوفوا ويعدّلوا. المشترك (من جواله) بيشوف بطاقته بس، وبيسجّل حضوره مرة باليوم.
 // انسخ هالملف كامل والصقه بـ Firebase ← Firestore Database ← Rules ← Publish
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -10,16 +11,28 @@ service cloud.firestore {
     function isOwner() { return signedIn() && exists(ownerDoc()) && get(ownerDoc()).data.uid == request.auth.uid; }
     function isStaff() { return signedIn() && exists(staffDoc()) && get(staffDoc()).data.active == true; }
 
+    // جوال المشترك المربوط (بعد موافقة الاستقبال)
+    function bindingDoc() { return /databases/$(database)/documents/bindings/$(request.auth.uid); }
+    function isBound(memberId) { return signedIn() && exists(bindingDoc()) && get(bindingDoc()).data.memberId == memberId; }
+
+    // تاريخ اليوم بتوقيت عمّان (UTC+3) بصيغة 2026-11-26
+    function today() {
+      let t = request.time + duration.value(3, 'h');
+      let m = t.month();
+      let d = t.day();
+      return string(t.year()) + '-' + (m < 10 ? '0' : '') + string(m) + '-' + (d < 10 ? '0' : '') + string(d);
+    }
+
     // مين مالك النادي (بيتسجّل مرة وحدة أول تشغيل)
     match /meta/owner {
       allow read: if true;
       allow create: if signedIn() && !exists(ownerDoc()) && request.resource.data.uid == request.auth.uid;
       allow update, delete: if false;
     }
-    // حالة الإشعارات وطلبات التجربة
+    // حالة الإشعارات، وكود باب الحضور (الكود بيغيّره المالك بس)
     match /meta/{doc} {
       allow read: if isStaff();
-      allow write: if isStaff() && doc != 'owner';
+      allow write: if isStaff() && doc != 'owner' && (doc != 'door' || isOwner());
     }
     // حسابات الموظفين: المالك بس بيضيف ويوقف
     match /staff/{uid} {
@@ -42,6 +55,52 @@ service cloud.firestore {
       allow read: if isOwner();
       allow create, update: if isStaff() && request.resource.data.uid == request.auth.uid;
       allow delete: if isStaff();
+    }
+
+    // ===== الحضور الذاتي (NFC و QR) =====
+
+    // طلب ربط جوال: المشترك بيكتب رقمه، والاستقبال بيوافق
+    match /linkRequests/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isStaff());
+      allow list: if isStaff();
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['phone', 'device', 'at'])
+        && request.resource.data.phone is string
+        && request.resource.data.phone.size() >= 8 && request.resource.data.phone.size() <= 16
+        && request.resource.data.device is string && request.resource.data.device.size() <= 60
+        && request.resource.data.at == request.time;
+      allow delete: if signedIn() && (request.auth.uid == uid || isStaff());
+    }
+    // الجوالات المربوطة: كل جوال لمشترك واحد بس. الاستقبال بيربط، والمشترك بيقدر يلغي ربط جواله
+    match /bindings/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isStaff());
+      allow list: if isStaff();
+      allow create, update: if isStaff();
+      allow delete: if isStaff() || (signedIn() && request.auth.uid == uid);
+    }
+    // بطاقة المشترك: نسخة مختصرة من بياناته (بدون ملاحظات الموظفين) لصفحة الحضور على جواله
+    match /cards/{id} {
+      allow get: if isStaff() || isBound(id);
+      allow list: if isStaff();
+      allow write: if isStaff();
+    }
+    // سجل الحضور: المشترك بيسجّل نفسه مرة باليوم، من جواله المربوط، وبكود الباب، واشتراكه فعّال
+    match /checkins/{cid} {
+      allow get: if isStaff() || isBound(cid.split('_')[0]);
+      allow list: if isStaff();
+      allow create: if isStaff() || (
+        isBound(request.resource.data.memberId)
+        && request.resource.data.keys().hasOnly(['memberId', 'date', 'at', 'uid', 'key', 'via', 'merged'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.date == today()
+        && cid == request.resource.data.memberId + '_' + today()
+        && request.resource.data.at == request.time
+        && request.resource.data.merged == false
+        && request.resource.data.via in ['nfc', 'qr']
+        && request.resource.data.key == get(/databases/$(database)/documents/meta/door).data.key
+        && get(/databases/$(database)/documents/cards/$(request.resource.data.memberId)).data.endDate >= today()
+      );
+      allow update, delete: if isStaff();
     }
   }
 }
